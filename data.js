@@ -2938,6 +2938,17 @@ const STORES_DATA = [
                            "bobina-30x40"
                        ],
         "lastVisit":  null
+    },
+    {
+        "id":  "bahamas-98-emporio-bahamas-marileusa",
+        "name":  "98 - EMPORIO BAHAMAS MARILEUSA",
+        "network":  "BAHAMAS",
+        "productIds":  [
+                           "lixo-bahamas-30l",
+                           "lixo-bahamas-50l",
+                           "lixo-bahamas-100l"
+                       ],
+        "lastVisit":  null
     },{
         "id": "bramil-nova-friburgo",
         "name": "812 BRAMIL - NOVA FRIBURGO",
