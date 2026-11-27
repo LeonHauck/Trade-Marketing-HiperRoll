@@ -2918,6 +2918,9 @@ const STORES_DATA = [
                            "lixo-bahamas-30l",
                            "lixo-bahamas-50l",
                            "lixo-bahamas-100l",
+                           "bobina-20x30",
+                           "bobina-25x35",
+                           "bobina-30x40",
                            "pending"
                        ],
         "lastVisit":  null
@@ -2929,7 +2932,10 @@ const STORES_DATA = [
         "productIds":  [
                            "lixo-bahamas-30l",
                            "lixo-bahamas-50l",
-                           "lixo-bahamas-100l"
+                           "lixo-bahamas-100l",
+                           "bobina-20x30",
+                           "bobina-25x35",
+                           "bobina-30x40"
                        ],
         "lastVisit":  null
     },{
