@@ -258,6 +258,52 @@ const Storage = (function () {
         return result;
     }
 
+    // Resposta curta do servidor (ver syncEcho em backend/api.php): como ficou cada item
+    // enviado. Aplicada sobre a foto do que foi enviado, dá a foto do servidor.
+    function patchSnapshot(snap, changes) {
+        const result = { store_updates: new Map(snap.store_updates), dismissed: new Set(snap.dismissed) };
+        Object.keys(LIST_KEYS).forEach(name => {
+            result[name] = new Map(snap[name]);
+            const c = changes[name];
+            if (!c) return;
+            c.remove.forEach(item => result[name].delete(LIST_KEYS[name](item)));
+            c.upsert.forEach(item => result[name].set(LIST_KEYS[name](item), JSON.stringify(item)));
+        });
+        if (changes.store_updates) {
+            changes.store_updates.remove.forEach(id => result.store_updates.delete(id));
+            Object.entries(changes.store_updates.set).forEach(([id, value]) => result.store_updates.set(id, JSON.stringify(value)));
+        }
+        if (changes.dismissed) {
+            changes.dismissed.remove.forEach(x => result.dismissed.delete(x));
+            changes.dismissed.add.forEach(x => result.dismissed.add(x));
+        }
+        return result;
+    }
+
+    // As mesmas alterações sem os itens que o usuário mexeu de novo enquanto a resposta não
+    // chegava (a versão da tela é mais nova e vai na próxima rodada)
+    function withoutKeys(changes, skip) {
+        const result = {};
+        Object.keys(LIST_KEYS).forEach(name => {
+            const c = changes[name];
+            if (!c) return;
+            const keyOf = LIST_KEYS[name];
+            const busy = new Set(skip[name] ? [...skip[name].upsert, ...skip[name].remove].map(keyOf) : []);
+            result[name] = { upsert: c.upsert.filter(item => !busy.has(keyOf(item))), remove: c.remove.filter(item => !busy.has(keyOf(item))) };
+        });
+        if (changes.store_updates) {
+            const busy = new Set(skip.store_updates ? [...Object.keys(skip.store_updates.set), ...skip.store_updates.remove] : []);
+            const set = {};
+            Object.entries(changes.store_updates.set).forEach(([id, value]) => { if (!busy.has(id)) set[id] = value; });
+            result.store_updates = { set, remove: changes.store_updates.remove.filter(id => !busy.has(id)) };
+        }
+        if (changes.dismissed) {
+            const busy = new Set(skip.dismissed ? [...skip.dismissed.add, ...skip.dismissed.remove] : []);
+            result.dismissed = { add: changes.dismissed.add.filter(x => !busy.has(x)), remove: changes.dismissed.remove.filter(x => !busy.has(x)) };
+        }
+        return result;
+    }
+
     // Alterações que foram geradas mas ainda não confirmadas pelo servidor. Ficam gravadas
     // no navegador para serem reenviadas se a página for fechada antes da resposta.
     async function readOutbox() {
@@ -282,7 +328,10 @@ const Storage = (function () {
         let server;
         if (changes) {
             await writeOutbox(changes);
-            server = await call('sync', { changes }, false, false);
+            // "base": a versão dos dados em que esta tela se baseia. Se ninguém mais gravou desde
+            // então, o servidor responde só com os itens enviados, sem mandar tudo de novo.
+            const body = sent && Number.isInteger(_version) ? { changes, base: _version } : { changes };
+            server = await call('sync', body, false, false);
         } else {
             if (_base) {
                 const check = await call('version');
@@ -294,13 +343,18 @@ const Storage = (function () {
         if (!server || !server.ok) return null;
         if (changes) await writeOutbox(null);
 
-        _base = snapshot(server);
+        // Resposta curta: o servidor ficou igual ao que foi enviado, com os itens devolvidos
+        const partial = !!(server.partial && sent && server.changes);
+        _base = partial ? patchSnapshot(sent, server.changes) : snapshot(server);
         _version = server.version;
 
         // O que o usuário alterou enquanto a resposta não chegava é reaplicado por cima
-        const now = snapshot(getLocalState());
+        const local = getLocalState();
+        const now = snapshot(local);
         const inFlight = sent ? diff(sent, now) : null;
-        const state = inFlight ? applyChanges(server, inFlight) : server;
+        const state = partial
+            ? applyChanges(local, inFlight ? withoutKeys(server.changes, inFlight) : server.changes)
+            : (inFlight ? applyChanges(server, inFlight) : server);
         const changed = diff(now, inFlight ? snapshot(state) : _base) !== null;
         return { state, changed, pending: inFlight !== null };
     }
@@ -341,6 +395,9 @@ const Storage = (function () {
 
             const result = await call('upload_photo', formData, true, false);
             if (result && result.ok) {
+                // A foto só mexeu no mapa de fotos, que esta tela já atualiza sozinha: acompanha
+                // a versão para a próxima sincronização continuar curta
+                if (Array.isArray(result.version) && result.version[0] === _version) _version = result.version[1];
                 return { url: result.url, photo: result.photo }; // url ex: "uploads/photo_1234_123456789_1234.jpg"
             }
             return null;

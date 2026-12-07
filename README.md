@@ -346,8 +346,9 @@ flowchart LR
 
 - **Cadastros fixos em arquivos JS.** Lojas e produtos ficam em `data.js`; coordenadas em `store-geo.js`; catálogo comercial em `products-hiperroll.js`; códigos de cliente em `cd-clientes.js`.
 - **Persistência local.** `db.js` usa IndexedDB quando o sistema é servido por HTTP(S) e recorre ao `localStorage` quando aberto direto do arquivo.
-- **Sincronização por diferenças.** `storage.js` guarda o último estado recebido do servidor e, ao gravar, envia só o que aquele usuário criou, alterou ou excluiu. O servidor aplica isso por cima do que já tem e devolve o estado completo, então uma tela desatualizada nunca apaga o que outro usuário gravou. Os planos de rota sincronizam do mesmo jeito; na primeira abertura desta versão, os planos que existiam só no navegador são enviados ao servidor.
+- **Sincronização por diferenças.** `storage.js` guarda o último estado recebido do servidor e, ao gravar, envia só o que aquele usuário criou, alterou ou excluiu. O servidor aplica isso por cima do que já tem, então uma tela desatualizada nunca apaga o que outro usuário gravou. O painel informa a versão dos dados em que se baseou: se ninguém mais gravou desde então, a resposta traz só os itens enviados, como ficaram gravados (com autoria e códigos atuais), e não o estado completo; se alguém gravou, vem o estado completo. Os planos de rota sincronizam do mesmo jeito; na primeira abertura desta versão, os planos que existiam só no navegador são enviados ao servidor.
 - **Atualização automática.** Com a tela visível, o painel consulta a versão dos dados a cada minuto, ao voltar para a aba e antes de cada gravação; só baixa o estado completo quando alguém gravou algo.
+- **Desempenho no celular.** As respostas da API saem compactadas (gzip), cerca de um décimo do tamanho, e registrar uma visita custa uma consulta leve de versão mais uma gravação de poucos KB. Medido com 3.000 visitas no 4G simulado: o "Salvar" caiu de 13–15 s (baixava o estado completo, 2,8 MB, duas vezes) para 2–3 s.
 - **Gravações em fila.** O servidor usa uma trava para atender uma gravação por vez e troca cada arquivo de uma vez só, de modo que duas pessoas salvando no mesmo instante não corrompem nem perdem dados.
 - **Tolerância a queda de conexão.** Uma alteração que não chegou ao servidor fica guardada no navegador e é reenviada na próxima sincronização ou na próxima abertura da página.
 - **Backend sem banco de dados.** `backend/api.php` lê e grava arquivos JSON em `backend/data/` e salva as fotos em `uploads/`, com os dados de cada uma (hora, usuário, localização e distância da loja) em `backend/data/photos.json`.
@@ -472,7 +473,7 @@ Todas as chamadas vão para `backend/api.php?action=<ação>`. Fora `login`, `lo
 | `session` | GET | Informa se a sessão do navegador ainda é válida |
 | `load` | GET | Retorna todo o estado: visitas, rupturas, histórico, pedidos, status das lojas, fotos e a versão dos dados |
 | `version` | GET | Retorna só a versão dos dados, para o painel saber se há novidades |
-| `sync` | POST | Aplica as alterações enviadas (itens criados, alterados e excluídos) e devolve o estado atualizado |
+| `sync` | POST | Aplica as alterações enviadas (itens criados, alterados e excluídos). Com `base` igual à versão atual, devolve só os itens enviados (`partial`); senão, o estado completo |
 | `upload_photo` | POST | Envia uma foto (de uma visita ou da rota do promotor), com a loja e a localização do celular; o servidor grava a hora, o usuário e a distância até a loja. Na rota do promotor, a primeira foto do dia na loja cria a visita |
 | `delete_photos` | POST | Remove as fotos de uma visita |
 | `photo` | GET | Abre uma foto de `uploads/` (exige sessão) |

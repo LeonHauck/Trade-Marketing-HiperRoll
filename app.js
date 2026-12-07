@@ -6346,6 +6346,12 @@ function updateNotifications() {
     if (!badge || !list) return;
 
     const notifications = [];
+    // Consultas por chave em vez de percorrer as listas para cada ruptura de cada visita
+    // (com milhares de visitas, isso deixava cada gravação lenta no celular)
+    const dismissed = new Set(dismissedNotifications);
+    const storeById = new Map(stores.map(s => [s.id, s]));
+    const productById = new Map(products.map(p => [p.id, p]));
+    const validated = new Set(validatedRuptures.map(r => `${r.productId}:${r.storeId}`));
 
     // 1. Alertas de Atraso Crítico (+14 dias)
     stores.forEach(s => {
@@ -6354,7 +6360,7 @@ function updateNotifications() {
             const diff = Math.floor((new Date() - last) / (1000 * 60 * 60 * 24));
             if (diff >= 14) {
                 const notifId = `overdue-${s.id}-${s.lastVisit}`;
-                if (!dismissedNotifications.includes(notifId)) {
+                if (!dismissed.has(notifId)) {
                     notifications.push({
                         id: notifId,
                         type: 'danger',
@@ -6371,13 +6377,13 @@ function updateNotifications() {
     visits.forEach(v => {
         if (v.ruptures && v.ruptures.length > 0) {
             v.ruptures.forEach(pId => {
-                const store = stores.find(s => s.id === v.storeId);
-                const prod = products.find(p => p.id === pId);
+                const store = storeById.get(v.storeId);
+                const prod = productById.get(pId);
                 const notifId = `rupture-${v.id}-${pId}`;
                 
                 // Só mostra se não foi validada e não foi "limpa/dismissed"
-                const isValidated = validatedRuptures.some(r => r.productId === pId && r.storeId === v.storeId);
-                if (!isValidated && !dismissedNotifications.includes(notifId)) {
+                const isValidated = validated.has(`${pId}:${v.storeId}`);
+                if (!isValidated && !dismissed.has(notifId)) {
                     notifications.push({
                         id: notifId,
                         type: 'warning',
@@ -6611,6 +6617,7 @@ async function handleVisitSubmit(e) {
             // Recalcula status das lojas envolvidas
             recomputeStoreStatus(storeId);
             if (oldStoreId !== storeId) recomputeStoreStatus(oldStoreId);
+            checkOverdueStores(); // o status novo da loja vai na mesma gravação
 
             try {
                 await persistAppState();
@@ -6741,6 +6748,9 @@ async function handleVisitSubmit(e) {
             }
         }
     });
+
+    // O status novo da loja vai na mesma gravação (sem precisar de outra ida ao servidor)
+    checkOverdueStores();
 
     // Feedback e Reset imediato
     try {

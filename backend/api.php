@@ -100,6 +100,13 @@ function respondError(int $status, string $message): void {
 
 $action = $_GET['action'] ?? '';
 
+// Respostas em JSON saem compactadas (gzip) quando o navegador aceita: o estado completo
+// cai para cerca de um décimo do tamanho, o que pesa muito no 4G. Fotos e o .zip já vêm
+// compactados e são enviados como estão.
+if (!in_array($action, ['photo', 'photos_zip'], true) && extension_loaded('zlib') && !ini_get('zlib.output_compression')) {
+    ob_start('ob_gzhandler');
+}
+
 // Só abre sessão para quem já tem o cookie ou está entrando agora — assim acessos
 // anônimos (robôs, tela de login) não criam arquivos de sessão no servidor.
 if (isset($_COOKIE[session_name()]) || $action === 'login') {
@@ -174,15 +181,88 @@ function fullState(): array {
     return [
         'ok'                 => true,
         'version'            => stateVersion(),
-        'visits'             => readData('visits.json', []),
+        'visits'             => stateList('visits'),
         'store_updates'      => $asObject(readData('store_updates.json', [])),
-        'validated_ruptures' => readData('ruptures.json', []),
+        'validated_ruptures' => stateList('validated_ruptures'),
         'dismissed'          => readData('dismissed.json', []),
-        'resolved_history'   => readData('resolved_history.json', []),
+        'resolved_history'   => stateList('resolved_history'),
         'photo_map'          => $asObject(readData('photo_map.json', [])),
-        'pedidos'            => canAccess('pedidos') ? readData('pedidos.json', []) : [],
-        'route_plans'        => visibleRoutePlans(),
+        'pedidos'            => stateList('pedidos'),
+        'route_plans'        => stateList('route_plans'),
     ];
+}
+
+// Uma lista do estado, como este usuário a recebe
+function stateList(string $collection): array {
+    switch ($collection) {
+        case 'visits':             return readData('visits.json', []);
+        case 'validated_ruptures': return readData('ruptures.json', []);
+        case 'resolved_history':   return readData('resolved_history.json', []);
+        case 'pedidos':            return canAccess('pedidos') ? readData('pedidos.json', []) : [];
+        case 'route_plans':        return visibleRoutePlans();
+    }
+    return [];
+}
+
+// Resposta curta do "sync". Se ninguém mais gravou desde a versão que o painel conhece,
+// o estado do servidor é o que o painel já tem mais o que ele acabou de mandar: basta
+// devolver como ficou cada item enviado (com autoria e códigos atuais, ou ausente, se o
+// servidor não o aceitou), em vez de todos os dados de novo.
+function syncEcho(array $changes): array {
+    $echo = [];
+    foreach (['visits', 'pedidos', 'validated_ruptures', 'resolved_history', 'route_plans'] as $collection) {
+        $c = $changes[$collection] ?? null;
+        if (!is_array($c)) continue;
+        // chave => item com que o painel encontra a mesma chave (o enviado e, se o código do
+        // produto mudou, também a versão com o código atual)
+        $touched = [];
+        foreach (['upsert', 'remove'] as $part) {
+            foreach ((isset($c[$part]) && is_array($c[$part])) ? $c[$part] : [] as $item) {
+                foreach ([$item, withCurrentProductIds($collection, $item)] as $variant) {
+                    $key = itemKey($collection, $variant);
+                    if ($key !== null) $touched['k' . $key] = $variant;
+                }
+            }
+        }
+        if (count($touched) === 0) continue;
+        $stored = [];
+        foreach (stateList($collection) as $item) {
+            $key = itemKey($collection, $item);
+            if ($key !== null && isset($touched['k' . $key])) $stored['k' . $key] = $item;
+        }
+        $echo[$collection] = ['upsert' => array_values($stored), 'remove' => array_values(array_diff_key($touched, $stored))];
+    }
+
+    $su = $changes['store_updates'] ?? null;
+    if (is_array($su)) {
+        $ids = array_merge(array_keys((isset($su['set']) && is_array($su['set'])) ? $su['set'] : []),
+                           (isset($su['remove']) && is_array($su['remove'])) ? $su['remove'] : []);
+        if (count($ids) > 0) {
+            $updates = readData('store_updates.json', []);
+            $set = []; $remove = [];
+            foreach ($ids as $id) {
+                $id = (string) $id;
+                if (isset($updates[$id])) $set[$id] = $updates[$id]; else $remove[] = $id;
+            }
+            $echo['store_updates'] = ['set' => count($set) > 0 ? $set : new stdClass(), 'remove' => $remove];
+        }
+    }
+
+    $dm = $changes['dismissed'] ?? null;
+    if (is_array($dm)) {
+        $values = array_merge((isset($dm['add']) && is_array($dm['add'])) ? $dm['add'] : [],
+                              (isset($dm['remove']) && is_array($dm['remove'])) ? $dm['remove'] : []);
+        if (count($values) > 0) {
+            $current = array_flip(array_map('strval', array_filter(readData('dismissed.json', []), 'is_scalar')));
+            $add = []; $remove = [];
+            foreach ($values as $value) {
+                if (!is_scalar($value)) continue;
+                if (isset($current[(string) $value])) $add[] = $value; else $remove[] = $value;
+            }
+            $echo['dismissed'] = ['add' => array_values(array_unique($add)), 'remove' => array_values(array_unique($remove))];
+        }
+    }
+    return $echo;
 }
 
 // Planos de rota: quem tem a aba Rotas vê todos; o promotor vê só os atribuídos a ele.
@@ -943,6 +1023,7 @@ switch ($action) {
     case 'sync':
         if ($method !== 'POST') { http_response_code(405); echo json_encode(['ok'=>false]); break; }
         $changes = (isset($body['changes']) && is_array($body['changes'])) ? $body['changes'] : [];
+        $versionBefore = stateVersion();
 
         $lists = ['visits' => 'visits.json', 'pedidos' => 'pedidos.json',
                   'validated_ruptures' => 'ruptures.json', 'resolved_history' => 'resolved_history.json',
@@ -986,7 +1067,13 @@ switch ($action) {
             echo json_encode(['ok' => false, 'error' => 'Não foi possível gravar os dados no servidor.']);
             break;
         }
-        echo json_encode(fullState());
+        // O painel diz a versão em que se baseou: se ninguém mais gravou desde então, a
+        // resposta traz só os itens que ele mandou (ver syncEcho); senão, o estado completo
+        if (isset($body['base']) && is_int($body['base']) && $body['base'] === $versionBefore) {
+            echo json_encode(['ok' => true, 'version' => stateVersion(), 'partial' => true, 'changes' => syncEcho($changes)]);
+        } else {
+            echo json_encode(fullState());
+        }
         break;
 
     // As ações save_* e delete_* abaixo são da versão anterior do painel. Continuam
@@ -1056,6 +1143,7 @@ switch ($action) {
     case 'upload_photo':
         if ($method !== 'POST') { http_response_code(405); echo json_encode(['ok'=>false]); break; }
         if (!canAccess('visits') && !canAccess('myroute')) respondError(403, 'Sem permissão para enviar fotos.');
+        $versionBefore = stateVersion();
 
         if (!isset($_FILES['photo'])) {
             http_response_code(400);
@@ -1120,7 +1208,13 @@ switch ($action) {
             $photos[] = $record;
             writeData('photos.json', $photos);
 
-            echo json_encode(['ok' => true, 'url' => 'uploads/' . $filename, 'photo' => $record]);
+            $response = ['ok' => true, 'url' => 'uploads/' . $filename, 'photo' => $record];
+            // Foto de visita registrada no painel: de que versão a que versão ela levou os dados.
+            // Só o mapa de fotos mudou, e o painel já sabe da foto, então a próxima sincronização
+            // dele continua curta. (A foto da rota do promotor pode ter criado uma visita: fica
+            // de fora, e o painel recebe essa visita na sincronização.)
+            if ($source !== 'route') $response['version'] = [$versionBefore, stateVersion()];
+            echo json_encode($response);
         } else {
             http_response_code(500);
             echo json_encode(['ok' => false, 'error' => 'Falha ao mover arquivo']);
