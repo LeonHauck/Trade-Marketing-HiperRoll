@@ -320,8 +320,50 @@ function applyServerState(state) {
     persistLocalStorageJson('hr_pedidos', pedidos);
 }
 
+// ---------- Redesenho agrupado ----------
+// Uma gravação pede para redesenhar a tela de vários lugares (a resposta do servidor, o fim
+// da gravação, a troca de página). Os pedidos feitos no mesmo instante viram um só, que roda
+// logo depois de a tela mostrar o que já mudou (ex.: a janela de visita fechada).
+// 'data': só os dados da página (refreshCurrentView); 'page': a página inteira, que já
+// inclui os dados.
+let pendingViewRender = null; // null | 'data' | 'page'
+let viewRenderScheduled = false;
+
+function requestViewRender(kind) {
+    if (kind === 'page') pendingViewRender = 'page';
+    else if (!pendingViewRender) pendingViewRender = 'data';
+    if (viewRenderScheduled) return;
+    viewRenderScheduled = true;
+    let ran = false;
+    const run = () => {
+        if (ran) return;
+        ran = true;
+        clearTimeout(fallback);
+        viewRenderScheduled = false;
+        const what = pendingViewRender;
+        pendingViewRender = null;
+        if (what === 'page') renderCurrentPageNow();
+        else if (what === 'data') refreshCurrentViewNow();
+    };
+    // Depois do próximo quadro da tela; com a aba escondida não há quadro, então o tempo limite
+    // garante que o redesenho aconteça mesmo assim
+    const fallback = setTimeout(run, 150);
+    requestAnimationFrame(() => setTimeout(run, 0));
+}
+
+// Página inteira de novo (o que a tela fazia logo após gravar uma visita)
+function renderCurrentPageNow() {
+    renderPage(currentPage || 'dashboard');
+    updateStats();
+    updateNotifications();
+}
+
 // Redesenha só os dados da tela atual, sem mexer nos filtros que o usuário preencheu.
 function refreshCurrentView() {
+    requestViewRender('data');
+}
+
+function refreshCurrentViewNow() {
     // Com visitas marcadas para exclusão, redesenhar a tabela desmarcaria tudo
     if (document.querySelector('.visit-checkbox:checked')) return;
 
@@ -1408,16 +1450,17 @@ function setupEventListeners() {
     };
 
     window.getGlobalFilteredRuptures = function() {
+        const storeById = new Map(stores.map(s => [s.id, s]));
         // Começa excluindo rupturas de redes que não devem aparecer
         let filtered = validatedRuptures.filter(r => {
-            const s = stores.find(s => s.id === r.storeId);
+            const s = storeById.get(r.storeId);
             return s && !EXCLUDED_NETWORKS.has(s.network);
         });
 
         // Filtra por data: usa a data da última visita é loja como referência
         if (globalFilterDateStart || globalFilterDateEnd) {
             filtered = filtered.filter(r => {
-                const store = stores.find(s => s.id === r.storeId);
+                const store = storeById.get(r.storeId);
                 const visitDate = store && store.lastVisit ? store.lastVisit : null;
                 if (!visitDate) return false; // sem visita registrada ? não exibe
                 if (globalFilterDateStart && visitDate < globalFilterDateStart) return false;
@@ -1429,7 +1472,7 @@ function setupEventListeners() {
         // Filtra por rede
         if (globalFilterNetworks.length > 0) {
             filtered = filtered.filter(r => {
-                const s = stores.find(store => store.id === r.storeId);
+                const s = storeById.get(r.storeId);
                 return s && globalFilterNetworks.includes(s.network);
             });
         }
@@ -1437,6 +1480,7 @@ function setupEventListeners() {
     };
 
     window.getGlobalFilteredVisits = function() {
+        const storeById = new Map(stores.map(s => [s.id, s]));
         let filtered = visits;
         if (globalFilterDateStart) {
             filtered = filtered.filter(v => v.date >= globalFilterDateStart);
@@ -1446,13 +1490,13 @@ function setupEventListeners() {
         }
         if (globalFilterNetworks.length > 0) {
             filtered = filtered.filter(v => {
-                const s = stores.find(store => store.id === v.storeId);
+                const s = storeById.get(v.storeId);
                 return s && globalFilterNetworks.includes(s.network);
             });
         }
         // Excluir visitas de redes removidas
         filtered = filtered.filter(v => {
-            const s = stores.find(store => store.id === v.storeId);
+            const s = storeById.get(v.storeId);
             return s && !EXCLUDED_NETWORKS.has(s.network);
         });
         return filtered;
@@ -1714,15 +1758,13 @@ function renderPage(page) {
 function renderDashboard() {
     const list = document.getElementById('dashboardStoreList');
     if (!list) return;
-    list.innerHTML = '';
     
     const filteredStores = getGlobalFilteredStores();
 
-    filteredStores.forEach(store => {
-        const card = document.createElement('div');
+    // Montada como texto e colocada na tela de uma vez
+    list.innerHTML = filteredStores.map(store => {
         const eps = typeof getStoreLatestExtraPoints === 'function' ? getStoreLatestExtraPoints(store.id) : [];
-        card.className = 'store-card' + (eps.length > 0 ? ' has-extra-point' : '');
-        card.innerHTML = `
+        return `<div class="${'store-card' + (eps.length > 0 ? ' has-extra-point' : '')}">
             <div class="status-indicator ${store.currentStatus || store.status}"></div>
             <div class="store-info">
                 <p class="store-name">${store.name} <span class="network-tag">${store.network}</span></p>
@@ -1733,9 +1775,8 @@ function renderDashboard() {
                 ${renderStatusBadge(store)}
             </div>
             <button class="btn-icon" onclick="openVisitForStore('${store.id}')"><i class="fa-solid fa-chevron-right"></i></button>
-        `;
-        list.appendChild(card);
-    });
+        </div>`;
+    }).join('');
 }
 
 function renderHistoryView() {
@@ -6626,7 +6667,6 @@ async function handleVisitSubmit(e) {
                     await uploadVisitPhotos(editingVisitId, selectedPhotos.map(p => ({ ...p, meta: { ...p.meta, storeId } })));
                     photoCache[editingVisitId] = added.concat(photoCache[editingVisitId] || []);
                 }
-                renderValidatedRuptures();
                 selectedPhotos = [];
                 document.getElementById('photoPreviewContainer').innerHTML = '';
                 e.target.reset();
@@ -6635,10 +6675,9 @@ async function handleVisitSubmit(e) {
                 submitBtn.disabled = false;
                 submitBtn.innerHTML = originalBtnText;
                 checkOverdueStores();
-                renderPage(currentPage || 'dashboard');
-                updateStats();
-                updateNotifications();
                 showToast('Visita atualizada com sucesso!');
+                // A janela fecha já; a tela é redesenhada logo em seguida, uma vez só
+                requestViewRender('page');
             } catch (err) {
                 console.error('Erro ao salvar ediï¿½ï¿½o:', err);
                 submitBtn.disabled = false;
@@ -6755,28 +6794,26 @@ async function handleVisitSubmit(e) {
     // Feedback e Reset imediato
     try {
         await persistAppState();
-        renderValidatedRuptures();
-        
+
         selectedPhotos = [];
         const photoPreview = document.getElementById('photoPreviewContainer');
         if (photoPreview) photoPreview.innerHTML = '';
         e.target.reset();
-        
+
         visitModal.style.display = 'none';
         submitBtn.disabled = false;
         submitBtn.innerHTML = originalBtnText;
 
         checkOverdueStores();
-        renderPage(currentPage || 'dashboard');
-        updateStats();
-        updateNotifications();
-        
+
         if (autoResolvedCount > 0) {
             showToast(`${autoResolvedCount} rupturas resolvidas automaticamente nesta visita.`,
                       'success');
         } else {
             showToast("Visita registrada com sucesso!");
         }
+        // A janela fecha já; a tela é redesenhada logo em seguida, uma vez só
+        requestViewRender('page');
     } catch (err) {
         console.error("Erro ao salvar:", err);
         // Libera chaves legadas e tenta salvar novamente automaticamente
@@ -6822,7 +6859,27 @@ function suggestRupture(productId, storeId) {
     }
 }
 
+// A lista de rupturas é pedida por vários pontos da mesma atualização de tela (o painel, os
+// indicadores, a busca por loja). Os pedidos feitos de uma vez viram um só desenho, no fim
+// dessa atualização; vale o filtro do último pedido.
+let ruptureListScheduled = false;
+let ruptureListFilter;
+
 function renderValidatedRuptures(storeFilter) {
+    ruptureListFilter = storeFilter;
+    if (ruptureListScheduled) return;
+    ruptureListScheduled = true;
+    Promise.resolve().then(() => {
+        ruptureListScheduled = false;
+        try {
+            renderValidatedRupturesNow(ruptureListFilter);
+        } catch (err) {
+            console.error('Falha ao desenhar a lista de rupturas:', err);
+        }
+    });
+}
+
+function renderValidatedRupturesNow(storeFilter) {
     const container = document.getElementById('dashboardProductAlerts');
     const fRuptures = typeof getGlobalFilteredRuptures === 'function' ? getGlobalFilteredRuptures() : validatedRuptures;
     const countEl = document.getElementById('activeRupturesCount');
@@ -6876,9 +6933,12 @@ function renderValidatedRuptures(storeFilter) {
         }
     });
 
-    filtered.forEach(rupture => {
+    // A lista inteira é montada como texto e entra na tela de uma vez (bem mais rápido
+    // que acrescentar os itens um por um)
+    const storeById = new Map(stores.map(s => [s.id, s]));
+    container.innerHTML = filtered.map(rupture => {
         // Encontra a loja para pegar a data da última visita
-        const store = stores.find(s => s.id === rupture.storeId);
+        const store = storeById.get(rupture.storeId);
         
         let referenceTime = rupture.timestamp;
         if (store && store.lastVisit) {
@@ -6892,9 +6952,7 @@ function renderValidatedRuptures(storeFilter) {
         const visitCount = recurrenceMap[key] || 0;
         const isRecurrent = visitCount >= 2;
 
-        const item = document.createElement('div');
-        item.className = 'rupture-item' + (isRecurrent ? ' rupture-recurrent' : '');
-        item.innerHTML = `
+        return `<div class="${'rupture-item' + (isRecurrent ? ' rupture-recurrent' : '')}">
             <div class="rupture-item-header">
                 <span class="rupture-product">${rupture.productName}</span>
                 <span class="rupture-time">${timeDiff}</span>
@@ -6912,9 +6970,8 @@ function renderValidatedRuptures(storeFilter) {
                     <i class="fa-solid fa-check"></i> Resolvido
                 </button>
             </div>
-        `;
-        container.appendChild(item);
-    });
+        </div>`;
+    }).join('');
 }
 
 // Funï¿½ï¿½o chamada pelo input de busca por loja no painel de rupturas
